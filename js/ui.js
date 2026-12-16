@@ -5,6 +5,9 @@
 // ============================================================================
 const DESKTOP = !!window.petAPI;
 if (DESKTOP) document.documentElement.classList.add('desktop');
+// macOS: the local voice runs on the CPU or the Apple silicon GPU (MPS) instead of an NVIDIA card
+const MAC_UI = /Mac/i.test(navigator.platform || navigator.userAgent);
+const deviceName = d => d === 'cuda' ? 'NVIDIA 显卡' : d === 'mps' ? 'Apple 芯片 GPU' : 'CPU';
 
 let toastTimer = 0;
 // mood: a sticker of her beside the message (happy / pout / think / shy, img/st_*.png)
@@ -32,10 +35,16 @@ const Chat = {
     petSide(); resize();
   },
   toggle() { this.open($('#chat').classList.contains('hidden')); },
-  add(who, text, save = true) {
+  // ja: the Japanese she said it in (kept with the message, so a replay finds the same audio in the cache)
+  add(who, text, save = true, ja = '') {
     const el = document.createElement('div'); el.className = 'msg ' + who; el.textContent = text;
+    if (who === 'bot') {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'replay'; b.title = '再听一遍';
+      b.setAttribute('aria-label', '再听一遍'); b.onclick = () => sayAgain({ text, ja, kind: 'chat' });
+      el.append(b);
+    }
     $('#msgs').append(el); this.scroll();
-    if (save && who !== 'sys') { this.log.push({ who, text }); this.log = this.log.slice(-60); try { localStorage.setItem('l2d.chat', JSON.stringify(this.log)); } catch (_) {} }
+    if (save && who !== 'sys') { this.log.push(ja ? { who, text, ja } : { who, text }); this.log = this.log.slice(-60); try { localStorage.setItem('l2d.chat', JSON.stringify(this.log)); } catch (_) {} }
     return el;
   },
   // a sticker beside a short note, for the greeting and for errors (never saved); link: [text, onclick]
@@ -57,7 +66,7 @@ const Chat = {
   status(text, busy) { const s = $('#chatStatus'); s.textContent = text; s.classList.toggle('busy', !!busy); },
   restore() {
     try { this.log = JSON.parse(localStorage.getItem('l2d.chat') || '[]'); } catch (_) { this.log = []; }
-    for (const m of this.log) this.add(m.who, m.text, false);
+    for (const m of this.log) this.add(m.who, m.text, false, m.ja || '');
     // the model gets the recent conversation back as context
     AI.history = this.log.slice(-16).map(m => ({ role: m.who === 'user' ? 'user' : 'assistant', content: m.who === 'user' ? m.text : JSON.stringify({ reply: m.text }) }));
     if (!this.log.length) this.hello();
@@ -70,14 +79,14 @@ const Chat = {
     text = text.trim(); if (!text) return;
     touch(); this.add('user', text);
     S.look = { x: PET ? 0 : -0.35, y: 0.5, until: S.t + 2 };
-    if (!Store.data.aiChat || !AI.ready()) { const r = localReply(text); setTimeout(() => { say(r.reply, r.emotion, null, { kind: 'chat', ja: r.ja }); this.add('bot', r.reply); }, 350); return; }
+    if (!Store.data.aiChat || !AI.ready()) { const r = localReply(text); setTimeout(() => { say(r.reply, r.emotion, null, { kind: 'chat', ja: r.ja }); this.add('bot', r.reply, true, r.ja || ''); }, 350); return; }
     const id = ++AI.seq; AI.lastAt = S.t;
     setFace('curious', 30); twitchEars(); think(); this.status('正在输入…', true); this.typing(true); $('#chatForm button').disabled = true;
     try {
       const o = await AI.ask(text, aiState(), { remember: true, timeout: 45000 });
       // with a voice the reply waits (a little) for its audio, so words and voice start together
       if (id === AI.seq) await Voice.prepare(o.reply, { ja: o.ja, kind: 'chat' }, 10000);
-      this.typing(false); this.add('bot', o.reply);
+      this.typing(false); this.add('bot', o.reply, true, o.ja || '');
       if (id === AI.seq) applyAI(o, 'smile', null, true); else please(Math.max(0, o.affection) * 0.5);
     } catch (e) {
       this.typing(false); this.card('pout', 'AI 请求失败：' + e.message);
@@ -165,7 +174,7 @@ const Settings = {
     if (DESKTOP && this.auto && $('#sAutoStart').checked !== this.auto.on) await window.petAPI.autoStart($('#sAutoStart').checked);
     // switching to the local voice (or changing its Python / device) loads the model right away
     if (Voice.engine() === 'chieri' && (was !== 'chieri' || chieri !== JSON.stringify(Store.data.tts.chieri))) window.petAPI.chieriStart({ restart: was === 'chieri' });
-    this.close(); petSide(); toast('设置已保存', 2600, 'happy');
+    Voice.syncUI(); this.close(); petSide(); toast('设置已保存', 2600, 'happy');
   },
   async test() {
     const out = $('#sTestOut'), prev = Store.data;
@@ -223,10 +232,10 @@ const VoiceUI = {
     if (!DESKTOP || !Voice.caps.local) return;
     const c = Voice.caps, s = c.server || {}, el = $('#vEnv');
     const env = c.setup ? '正在安装运行环境（装好之前本地声线用不了）…' : c.envReady ? '运行环境已就绪'
-      : c.envPartial ? '运行环境上次没有装完：点「继续安装」' : '还没有运行环境：点「一键安装环境」，或填写已有 GPT-SoVITS 环境的 python.exe';
+      : c.envPartial ? '运行环境上次没有装完：点「继续安装」' : `还没有运行环境：点「一键安装环境」，或填写已有 GPT-SoVITS 环境的 ${MAC_UI ? 'python' : 'python.exe'}`;
     // which weights the server loaded (short hashes; the label only when they match the package's records)
     const m = s.model, w = m ? ` · ${m.label ? m.label + ' ' : 'GPT '}${m.gpt}${m.verified === false ? '，和模型包记录的不一致' : ''}` : '';
-    const run = { starting: ' · 正在加载模型…', ready: ` · 模型已加载（${s.device === 'cuda' ? 'NVIDIA 显卡' : 'CPU'}${w}）`, error: ' · ' + (s.msg || '出错了') }[s.state] || '';
+    const run = { starting: ' · 正在加载模型…', ready: ` · 模型已加载（${deviceName(s.device)}${w}）`, error: ' · ' + (s.msg || '出错了') }[s.state] || '';
     el.textContent = env + run; el.className = s.state === 'error' ? 'bad' : s.state === 'ready' ? 'ok' : '';
     $('#vSetup').textContent = c.setup ? '取消安装' : c.envReady ? '重新安装环境' : c.envPartial ? '继续安装' : '一键安装环境';
     if (c.setup && c.progress) this.progress(c.progress);
@@ -283,12 +292,19 @@ const VoiceUI = {
       const r = await window.petAPI.chieriSetup({ mirror: $('#vMirror').checked, device: $('#vDevice').value });
       this.log(r.ok ? '✔ 安装完成' : '✘ ' + r.error); this.env();
       if (r.ok) toast('本地语音环境安装好了', 2600, 'happy');
-      if (r.code === 'nopython' && confirm('没有找到 Python 3.12。要打开 Python 官网的下载页面吗？\n安装时请勾选「Add python.exe to PATH」，装好后再点一次「一键安装环境」。')) window.petAPI.pythonPage();
+      if (r.code === 'nopython' && confirm(MAC_UI
+        ? '没有找到 Python 3.12。要打开 Python 官网的下载页面吗？\n也可以在终端里用 Homebrew 安装：brew install python@3.12。装好后再点一次「一键安装环境」。'
+        : '没有找到 Python 3.12。要打开 Python 官网的下载页面吗？\n安装时请勾选「Add python.exe to PATH」，装好后再点一次「一键安装环境」。')) window.petAPI.pythonPage();
     };
+    // the devices this machine can have: NVIDIA (CUDA) on Windows. On a Mac only the CPU: tried on an M3 Pro,
+    // the Apple silicon GPU (MPS) took 7–18 s a line against about 3 s on the CPU (chieri_server.py still takes --device mps)
+    for (const o of [...$('#vDevice').options]) if (o.value === 'mps' || (MAC_UI && o.value === 'cuda')) o.remove();
+    if (MAC_UI) { $('#vDevice').options[0].textContent = '自动（CPU）'; $('#vDevice').querySelector('[value=cpu]').textContent = 'CPU'; }
     $('#vCheck').onclick = async () => {
       this.log('检测中…');
       const r = await window.petAPI.chieriCheck({ python: $('#vPy').value.trim() });
-      this.log(!r.ok ? '✘ ' + r.error : `${r.exe}\nPython ${r.python} · torch ${r.torch || '未安装'} · ${r.cuda ? 'NVIDIA 显卡：' + r.gpu : '没有可用的 CUDA 显卡（会用 CPU，很慢）'}\n${r.missing.length ? '缺少：' + r.missing.join(', ') : '依赖齐全'}`);
+      const dev = r.cuda ? 'NVIDIA 显卡：' + r.gpu : r.mps ? 'Apple 芯片 GPU（MPS）可用' : '没有可用的 CUDA 显卡（会用 CPU，很慢）';
+      this.log(!r.ok ? '✘ ' + r.error : `${r.exe}\nPython ${r.python} · torch ${r.torch || '未安装'} · ${dev}\n${r.missing.length ? '缺少：' + r.missing.join(', ') : '依赖齐全'}`);
     };
     $('#vStart').onclick = () => { this.pull(); window.petAPI.chieriStart({ restart: true, python: this.draft.chieri.python, device: this.draft.chieri.device }); };
     $('#vPyPick').onclick = async () => { const p = await window.petAPI.pickPython(); if (p) $('#vPy').value = p; };

@@ -666,11 +666,13 @@ function updateFace(dt) {
 
 // ---------------------------------------------------------------- speech bubble
 const bubble = $('#bubble'), bubbleText = $('#bubbleText');
+let lastSaid = null;   // the line in the bubble: a click on the bubble says it again (sayAgain)
 let typing = null, bubbleHide = 0;
 // opt: { ja: Japanese for the voice, kind: 'react' | 'chat' } (see Voice.speak)
 function say(text, sem, dur, opt = {}) {
   if (sem) setFace(sem, dur || Math.max(2.2, text.length * 0.16));
   bubble.classList.remove('hidden');
+  lastSaid = { text, ja: opt.ja, kind: opt.kind }; bubble.classList.toggle('can-replay', Voice.sayable(text, opt.ja));
   let i = 0; clearInterval(typing); bubbleText.textContent = '';
   typing = setInterval(() => { i++; bubbleText.textContent = text.slice(0, i); if (i >= text.length) clearInterval(typing); }, 55);
   S.talkUntil = S.t + text.replace(/[…～♪！？\s.]/g, '').length * 0.055 + 0.15;
@@ -680,9 +682,20 @@ function say(text, sem, dur, opt = {}) {
 }
 // "…" while she thinks of an answer
 function think(sec = 25) {
-  clearInterval(typing); bubble.classList.remove('hidden');
+  clearInterval(typing); bubble.classList.remove('hidden', 'can-replay');
   bubbleText.innerHTML = '<span class="dots"><b></b><b></b><b></b></span>'; bubbleHide = S.t + sec;
 }
+// say a line of hers again: a click on the bubble, or the replay button on her messages in the chat.
+// Its audio is usually still in the cache, so it plays at once; the bubble shows the line meanwhile.
+function sayAgain(m) {
+  if (!m || !m.text) return;
+  if (!Voice.sayable(m.text, m.ja)) { toast(Voice.engine() === 'off' ? '要先在设置里选一个语音引擎，才能听她说话' : '这句没有可以朗读的内容', 2600, 'think'); return; }
+  lastSaid = m; clearInterval(typing);
+  bubble.classList.remove('hidden'); bubble.classList.add('can-replay'); bubbleText.textContent = m.text;
+  bubbleHide = S.t + Math.max(2.4, m.text.length * 0.16 + 1.2);
+  Voice.replay(m.text, { ja: m.ja, kind: m.kind || 'chat' });
+}
+bubble.addEventListener('click', e => { e.stopPropagation(); if (bubble.classList.contains('can-replay')) sayAgain(lastSaid); });
 
 // ---------------------------------------------------------------- reactions: fixed lines or AI
 // A reaction line for an event key of LINES. When AI reactions are on, the touch is described
@@ -695,9 +708,10 @@ function line(key, sem, dur) {
   AI.lastAt = S.t;
   if (sem) setFace(sem, dur || 6);
   think();
-  AI.ask(`[互动] 对方${desc}。`, aiState())
+  // not remembered in the chat history: AI.noteTouch keeps it for the next prompts instead (see ai.js)
+  AI.ask(`[互动] 对方${desc}。`, aiState(), { remember: false })
     // with a voice, the words wait (still "…") until the audio is ready, so both come together
-    .then(async o => { if (id !== AI.seq) return; await Voice.prepare(o.reply, { ja: o.ja }, 6000); if (id === AI.seq) applyAI(o, sem, dur, false); })
+    .then(async o => { AI.noteTouch(desc, o.reply); if (id !== AI.seq) return; await Voice.prepare(o.reply, { ja: o.ja }, 6000); if (id === AI.seq) applyAI(o, sem, dur, false); })
     .catch(e => { if (id !== AI.seq) return; say(pickLine(LINES[key]), sem, dur); aiFailed(e); });
 }
 // in recording mode every reaction says the first line of its list, so takes match the storyboard

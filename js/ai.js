@@ -98,7 +98,12 @@ const AI_EMOTIONS = ['neutral', 'smile', 'happy', 'gentle', 'surprised', 'shock'
 const AI_ACTIONS = { none: '无', hop: '开心地跳一下', swish: '甩尾巴', twitch: '抖耳朵', blush: '脸红', hearts: '冒出爱心', sweat: '慌张流汗', anger: '生气（冒青筋）', notes: '哼歌（冒音符）', sleep: '打瞌睡' };
 
 const AI = {
-  history: [],            // [{role:'user'|'assistant', content}]
+  history: [],            // [{role:'user'|'assistant', content}]: the chat only
+  // touch reactions of the last minutes and what she answered. Kept out of the history: there a run of
+  // protests made every later reply, chat included, more and more prickly. The prompt lists them instead,
+  // so she knows what just happened and does not say the same thing again.
+  recent: [],
+  noteTouch(desc, reply) { this.recent.push({ desc, reply, t: Date.now() }); this.recent = this.recent.slice(-6); },
   busy: false, lastAt: 0, seq: 0,
   ready() { const s = Store.data; return !!(s.model && s.baseUrl && (s.apiKey || /localhost|127\.0\.0\.1/.test(s.baseUrl))); },
 
@@ -107,8 +112,18 @@ const AI = {
     const act = Object.entries(AI_ACTIONS).map(([k, v]) => `${k}(${v})`).join('、');
     // a Japanese voice needs the reply in Japanese too; asking for it here saves a second request
     const ja = typeof Voice !== 'undefined' && Voice.wantsJa();
+    const recent = this.recent.filter(r => Date.now() - r.t < 180000);
     return `你在扮演桌面宠物角色「${s.name}」。以下是角色设定：
 ${s.persona}
+
+# 演绎分寸
+- 傲娇是「嘴硬心软」：她深爱对方，嘴上的抗议大多是害羞和逞强，不是真的生气。语气端庄、有点别扭，底色是温柔和亲近。
+- 不要哈气、嘶声、低吼，不要用「嘶——」「哈——！」「呲牙」这类凶巴巴的表达；（炸毛）这样的描写偶尔用一次就够，留给真的被粗暴对待或吃醋的时候。
+- 轻柔的触碰（摸头、碰耳朵、挠下巴或脖子、牵手、碰手）：脸红、小声嘟囔、嘴硬，但要看得出她其实很受用；好感越高越坦率、越黏人。
+- 粗暴的举动（用力拽耳朵或尾巴、扯裙子、推她、拎起来）：认真又有礼貌地说教，或者委屈地抗议，不骂人，很快就消气。
+- 不要反复用同一种抗议（比如每次都说「不要把我当小孩子」）。每次换个角度：害羞、关心对方、转移话题、小小地撒娇、前辈式的叮嘱都可以。
+- 聊天时先认真回应对方说的内容，像可靠的前辈那样关心、出主意，傲娇只是点缀。
+- 好感高时更温柔坦率；只有不满高或正在赌气时才冷淡、闹别扭，但也不会凶。
 
 你会收到两种输入：对方在聊天框里说的话，以及以「[互动]」开头的描述（对方用鼠标对你做了什么）。请始终以角色身份自然地回应。
 只输出一个 JSON 对象，不要输出任何其他文字或代码块标记：
@@ -117,8 +132,9 @@ ${s.persona}
 - emotion 取值之一：${emo}
 - action 取值之一：${act}
 - affection：这件事让你对对方的好感变化，-0.2 到 0.2 之间的小数。${ja ? `
-- ja：reply 里说出口的话的日语版（自然的口语，保持角色语气，自称「私」，用です・ます体），不含（）里的神态描写，不加注音。` : ''}
-当前状态：好感 ${Math.round(state.aff * 100)}/100，不满 ${Math.round(Math.min(1, state.ang) * 100)}/100${state.mood ? '，' + state.mood : ''}。`;
+- ja：reply 里说出口的话的日语版（自然的口语，保持角色语气，自称「私」，用です・ます体），不含（）里的神态描写，不加注音，不加「シャー」之类的拟声。` : ''}
+当前状态：好感 ${Math.round(state.aff * 100)}/100，不满 ${Math.round(Math.min(1, state.ang) * 100)}/100${state.mood ? '，' + state.mood : ''}。${recent.length ? `
+刚才的互动（从早到晚）：${recent.map(r => `对方${r.desc}${r.reply ? `，你说「${r.reply}」` : ''}`).join('；')}。接下来的反应别重复这些说法。` : ''}`;
   },
 
   // one round trip; resolves to {reply, emotion, action, affection, ja} or throws
@@ -135,37 +151,76 @@ ${s.persona}
     return t.trim().replace(/^[「"']+|[」"']+$/g, '');
   },
   // system prompt + messages -> the model's text
-  async complete(sys, msgs, { timeout = 20000, maxTokens = 500, temperature = 0.9 } = {}) {
+  inflight: 0,   // requests on their way: the voice's background caching (Voice.warm) waits for them
+  async complete(sys, msgs, opt = {}) {
+    this.inflight++;
+    try { return await this.completeOnce(sys, msgs, opt); } finally { this.inflight--; }
+  },
+  async completeOnce(sys, msgs, { timeout = 20000, maxTokens = 500, temperature = 0.9 } = {}) {
     const s = Store.data;
     let req;
     if (s.kind === 'anthropic') {
       req = { url: s.baseUrl.replace(/\/+$/, '') + '/v1/messages',
         headers: { 'content-type': 'application/json', 'x-api-key': s.apiKey, 'anthropic-version': '2026-10-21', 'anthropic-dangerous-direct-browser-access': 'true' },
         body: { model: s.model, max_tokens: 4000, system: sys, messages: msgs, output_config: { effort: 'low' } } };
-    } else {
-      const headers = { 'content-type': 'application/json' }; if (s.apiKey) headers.authorization = 'Bearer ' + s.apiKey;
-      req = { url: s.baseUrl.replace(/\/+$/, '') + '/chat/completions', headers,
-        body: { model: s.model, max_tokens: maxTokens, temperature, messages: [{ role: 'system', content: sys }, ...msgs] } };
-    }
+    } else return this.completeOpenAI(s, sys, msgs, { timeout, maxTokens, temperature });
     const res = await this.post(req, timeout);
-    if (s.kind === 'anthropic') {
-      if (res.stop_reason === 'refusal') throw new Error('模型拒绝了这次请求');
-      return (res.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+    if (res.stop_reason === 'refusal') throw new Error('模型拒绝了这次请求');
+    return (res.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+  },
+
+  // What each endpoint + model turned out to take. OpenAI's newer models refuse max_tokens (they want
+  // max_completion_tokens) and any temperature but the default; other OpenAI-compatible services may only
+  // know max_tokens. api.openai.com starts with max_completion_tokens (every chat model there takes it),
+  // the rest with max_tokens, and a 400 that names one of these fields as unsupported switches it and retries.
+  quirks: {},
+  async completeOpenAI(s, sys, msgs, { timeout, maxTokens, temperature }) {
+    const base = s.baseUrl.replace(/\/+$/, ''), key = base + '|' + s.model;
+    let host = ''; try { host = new URL(base).hostname; } catch (_) {}
+    const q = this.quirks[key] || (this.quirks[key] = { completionTokens: /(^|\.)api\.openai\.com$/.test(host), noTemperature: false });
+    const headers = { 'content-type': 'application/json' }; if (s.apiKey) headers.authorization = 'Bearer ' + s.apiKey;
+    let res;
+    for (let tries = 0; ; tries++) {
+      // max_completion_tokens also covers a reasoning model's hidden reasoning, so that cap is roomier
+      // (a ceiling, not what gets used): with 300–500 the reasoning alone can use it all up
+      const body = { model: s.model, ...(q.completionTokens ? { max_completion_tokens: Math.max(maxTokens, 4000) } : { max_tokens: maxTokens }),
+        ...(q.noTemperature ? {} : { temperature }), messages: [{ role: 'system', content: sys }, ...msgs] };
+      try { res = await this.post({ url: base + '/chat/completions', headers, body }, timeout); break; }
+      catch (e) {
+        const bad = tries < 3 && e.status === 400 ? this.unsupportedField(e.body) : '';
+        if (bad === 'max_tokens' && !q.completionTokens) q.completionTokens = true;
+        else if (bad === 'max_completion_tokens' && q.completionTokens) q.completionTokens = false;
+        else if (bad === 'temperature' && !q.noTemperature) q.noTemperature = true;
+        else throw e;
+      }
     }
-    return res.choices && res.choices[0] && res.choices[0].message && res.choices[0].message.content || '';
+    const c = res.choices && res.choices[0];
+    const text = c && c.message && c.message.content || '';
+    if (!text && c && c.finish_reason === 'length') throw new Error('模型的回复被截断了：输出上限用完了（可能都用在了推理上）');
+    return text;
+  },
+  // a 400's body -> the request field it says is not supported ('' if it is about something else)
+  unsupportedField(body) {
+    let err = {}; try { err = JSON.parse(body).error || {}; } catch (_) {}
+    const msg = String(err.message || body || ''), fields = ['max_tokens', 'max_completion_tokens', 'temperature'];
+    if (fields.includes(err.param) && /unsupported|not supported|does not support/i.test(msg + ' ' + (err.code || ''))) return err.param;
+    const m = /Unsupported (?:parameter|value): '(\w+)'|'(\w+)' (?:is not supported|does not support)/i.exec(msg);
+    const f = m && (m[1] || m[2]);
+    return fields.includes(f) ? f : '';
   },
 
   async post(req, timeout) {
     if (window.petAPI) {
       const r = await window.petAPI.aiRequest({ url: req.url, headers: req.headers, body: JSON.stringify(req.body), timeout });
-      if (!r.ok) throw new Error(r.error || `HTTP ${r.status}: ${String(r.text || '').slice(0, 200)}`);
+      // (status and body ride along so completeOpenAI can tell which field a 400 is about)
+      if (!r.ok) throw Object.assign(new Error(r.error || `HTTP ${r.status}: ${String(r.text || '').slice(0, 200)}`), { status: r.status, body: r.text || '' });
       return JSON.parse(r.text);
     }
     const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), timeout);
     try {
       const r = await fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body), signal: ctl.signal });
       const t = await r.text();
-      if (!r.ok) throw new Error(`HTTP ${r.status}: ${t.slice(0, 200)}`);
+      if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}: ${t.slice(0, 200)}`), { status: r.status, body: t });
       return JSON.parse(t);
     } catch (e) { throw e.name === 'AbortError' ? new Error('请求超时') : e; } finally { clearTimeout(timer); }
   },

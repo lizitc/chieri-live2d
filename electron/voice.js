@@ -8,19 +8,24 @@
 const { app, ipcMain, dialog, shell, BrowserWindow } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 const { spawn, execFile, execFileSync } = require('child_process');
 
+const WIN = process.platform === 'win32', MAC = process.platform === 'darwin';
 const VOICE_DIR = app.isPackaged ? path.join(process.resourcesPath, 'voice') : path.join(__dirname, '..', 'voice');
 const MODEL = path.join(VOICE_DIR, 'Chieri_GPTSoVITS_20261103');
 const SERVER = path.join(VOICE_DIR, 'chieri_server.py');
 const LOCAL = fs.existsSync(path.join(MODEL, 'delivery', 'chieri-gpt.ckpt')) && fs.existsSync(SERVER);
+// Windows: %LOCALAPPDATA%\chieri-tts; macOS: ~/Library/Application Support/<app>/chieri-tts
 const WORK = path.join(process.env.LOCALAPPDATA || app.getPath('userData'), 'chieri-tts');
-const ENV_PY = path.join(WORK, 'env', 'Scripts', 'python.exe');
+const ENV_PY = WIN ? path.join(WORK, 'env', 'Scripts', 'python.exe') : path.join(WORK, 'env', 'bin', 'python3');
+// macOS: the .app is signed, so Python's bytecode for the bundled GPT-SoVITS goes here instead of next to it
+const PYENV = WIN ? {} : { PYTHONPYCACHEPREFIX: path.join(WORK, 'pycache') };
 // written only once setup has installed and checked everything: the venv exists long before that
 const READY = path.join(WORK, 'env', 'chieri-ready.json');
 const CACHE = () => path.join(app.getPath('userData'), 'tts-cache');
-const CACHE_MAX = 400 * 1024 * 1024;
+const CACHE_MAX = 400 * 1024 * 1024, CACHE_DAYS = 30;
 const TORCH = ['torch==2.7.1', 'torchaudio==2.7.1', 'torchvision==0.22.1'];
 const MIRROR = 'https://pypi.tuna.tsinghua.edu.cn/simple';
 const WEIGHTS = ['chieri-gpt.ckpt', 'chieri-sovits.pth'].map(n => path.join(MODEL, 'delivery', n));
@@ -29,14 +34,28 @@ let getSettings = () => ({});
 const cfg = () => ((getSettings().tts || {}).chieri) || {};
 const send = (ch, v) => { for (const w of BrowserWindow.getAllWindows()) if (!w.isDestroyed()) w.webContents.send(ch, v); };
 const hash = s => crypto.createHash('sha1').update(s).digest('hex');
-// which weights are on disk: the package's recorded hashes plus each file's size and time. Part of the
-// audio cache key (new weights never reuse audio made with old ones) and a running server is restarted
-// when it changes. Checked on every line: two stats and a 1 KB read.
-function modelId() {
-  let rec = '';
-  try { rec = JSON.stringify(JSON.parse(fs.readFileSync(path.join(MODEL, 'delivery', 'training-summary.json'), 'utf8')).weights_sha256); } catch (_) {}
-  return hash(rec + WEIGHTS.map(f => { try { const s = fs.statSync(f); return `|${s.size}:${s.mtimeMs}`; } catch (_) { return '|-'; } }).join(''));
+// which weights are on disk: the sha256 of each weight file. Part of the audio cache key (new weights never
+// reuse audio made with old ones) and a running server is restarted when it changes. Checked on every line,
+// so a file is hashed only when its size or time differs from the last time (remembered in userData): an
+// update or reinstall copies the same weights anew with a new time, and the key (before: size and time
+// themselves) then changed too and threw the whole audio cache away, pre-generated lines included.
+const IDS = () => path.join(app.getPath('userData'), 'weights-sha256.json');
+let ids = null;
+function fileId(f) {
+  let st; try { st = fs.statSync(f); } catch (_) { return '-'; }
+  const stamp = `${st.size}:${st.mtimeMs}`;
+  if (!ids) { try { ids = JSON.parse(fs.readFileSync(IDS(), 'utf8')) || {}; } catch (_) { ids = {}; } }
+  if (ids[f] && ids[f].stamp === stamp) return ids[f].sha;
+  const h = crypto.createHash('sha256'), buf = Buffer.alloc(8 << 20);
+  let fd; try {
+    fd = fs.openSync(f, 'r');
+    for (let n; (n = fs.readSync(fd, buf, 0, buf.length, null)) > 0;) h.update(buf.subarray(0, n));
+  } catch (_) { return stamp; } finally { if (fd !== undefined) fs.closeSync(fd); }
+  ids[f] = { stamp, sha: h.digest('hex') };
+  try { fs.mkdirSync(path.dirname(IDS()), { recursive: true }); fs.writeFileSync(IDS(), JSON.stringify(ids)); } catch (_) {}
+  return ids[f].sha;
 }
+const modelId = () => hash(WEIGHTS.map(fileId).join('|'));
 
 // ---------------------------------------------------------------- state pushed to the settings dialog
 let server = null, serverState = { state: 'off', device: '', msg: '' }, setupJob = null;
@@ -81,32 +100,66 @@ function run(cmd, args, { timeout = 0, onLine, track } = {}) {
   });
 }
 
-// ---------------------------------------------------------------- disk cache (LRU by mtime)
-function cacheGet(key) {
-  const f = path.join(CACHE(), key);
+// ---------------------------------------------------------------- disk cache
+//   tts-cache/online/<key>                   online engines (the key covers the engine settings and the text)
+//   tts-cache/chieri-<weights>/<key>         local voice, one folder per set of weights (modelId)
+//   tts-cache/chieri-<weights>/fixed/<key>   its fixed lines (VOICE_JA, a known ~150, ~30 MB): kept for good
+// Eviction: a folder of weights no longer on disk goes as soon as the voice is used (its audio can never be
+// asked for again); the rest (fixed lines aside) goes once unused for CACHE_DAYS days, and beyond CACHE_MAX
+// the least recently used goes first (every hit refreshes the file's time). Files from before this layout,
+// straight in tts-cache/, age out the same way. Checked at the first write of a run, then every 40 writes.
+function cacheGet(f) {
   try { const b = fs.readFileSync(f); const now = new Date(); fs.utimes(f, now, now, () => {}); return b; } catch (_) { return null; }
 }
 let puts = 0;
-function cachePut(key, buf) {
-  try { fs.mkdirSync(CACHE(), { recursive: true }); fs.writeFileSync(path.join(CACHE(), key), buf); } catch (_) { return; }
-  if (puts++ % 40) return;
-  try {
-    const files = fs.readdirSync(CACHE()).map(n => { const f = path.join(CACHE(), n), st = fs.statSync(f); return { f, size: st.size, t: st.mtimeMs }; }).sort((a, b) => b.t - a.t);
-    let total = 0; for (const x of files) { total += x.size; if (total > CACHE_MAX) fs.unlinkSync(x.f); }
-  } catch (_) {}
+function cachePut(f, buf) {
+  try { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, buf); } catch (_) { return; }
+  if (puts++ % 40 === 0) evict();
+}
+function evict(now = Date.now()) {
+  const files = [];
+  const scan = d => {
+    let list = []; try { list = fs.readdirSync(d, { withFileTypes: true }); } catch (_) {}
+    for (const e of list) {
+      const f = path.join(d, e.name);
+      if (e.isDirectory()) { if (e.name !== 'fixed') scan(f); continue; }
+      try { const st = fs.statSync(f); files.push({ f, size: st.size, t: st.mtimeMs }); } catch (_) {}
+    }
+  };
+  scan(CACHE());
+  files.sort((a, b) => b.t - a.t);
+  let total = 0, gone = 0;
+  for (const x of files) {
+    total += x.size;
+    if (total > CACHE_MAX || now - x.t > CACHE_DAYS * 86400e3) { try { fs.unlinkSync(x.f); gone++; } catch (_) {} }
+  }
+  return gone;
+}
+// the folder for the weights on disk; the first time in a run (or after the weights changed) the folders of
+// other weights are deleted, but only when both weights could be read and hashed: a file missing or
+// unreadable for a moment (an update in progress) must not cost the cache of the weights that are there
+let cleanedFor = '';
+function chieriCache() {
+  const parts = WEIGHTS.map(fileId), id = hash(parts.join('|')), dir = path.join(CACHE(), 'chieri-' + id.slice(0, 16));
+  if (cleanedFor !== id && parts.every(x => /^[0-9a-f]{64}$/.test(x))) {
+    cleanedFor = id;
+    let names = []; try { names = fs.readdirSync(CACHE()); } catch (_) {}
+    for (const n of names) if (/^chieri-/.test(n) && path.join(CACHE(), n) !== dir) try { fs.rmSync(path.join(CACHE(), n), { recursive: true, force: true }); } catch (_) {}
+  }
+  return { id, dir };
 }
 
 // ---------------------------------------------------------------- online engines
 async function ttsFetch(r) {
   try {
     const u = new URL(r.url); if (!/^https?:$/.test(u.protocol)) throw new Error('只支持 http(s) 地址');
-    const key = hash('fetch|' + r.url + '|' + (r.ck || r.body));
-    const hit = cacheGet(key); if (hit) return { ok: true, bytes: hit };
+    const file = path.join(CACHE(), 'online', hash('fetch|' + r.url + '|' + (r.ck || r.body)));
+    const hit = cacheGet(file); if (hit) return { ok: true, bytes: hit };
     const res = await fetch(u, { method: 'POST', headers: r.headers, body: r.body, signal: AbortSignal.timeout(r.timeout || 30000) });
     const buf = Buffer.from(await res.arrayBuffer()), type = res.headers.get('content-type') || '';
     // some services answer errors with 200 and a JSON body
     if (!res.ok || /json|text\/(plain|html)/.test(type)) return { ok: false, status: res.status, text: buf.toString('utf8').slice(0, 400) };
-    cachePut(key, buf);
+    cachePut(file, buf);
     return { ok: true, bytes: buf };
   } catch (e) { return { ok: false, error: e.name === 'TimeoutError' ? '语音请求超时' : e.message }; }
 }
@@ -126,7 +179,16 @@ function killTree(proc, sync) {
 let strays = null;
 function stopStrays() {
   if (strays) return strays;
-  if (process.platform !== 'win32') return (strays = Promise.resolve());
+  if (!WIN) {
+    // macOS / Linux: the venv's python is the interpreter itself, so its pid is the server's
+    return (strays = run('/usr/bin/pgrep', ['-f', 'chieri_server\\.py'], { timeout: 10000 })
+      .then(out => {
+        let n = 0;
+        for (const pid of out.split(/\s+/).filter(Boolean).map(Number)) if (pid && pid !== process.pid) try { process.kill(pid, 'SIGKILL'); n++; } catch (_) {}
+        if (n) log(`已结束 ${n} 个上次残留的语音进程`);
+      })
+      .catch(() => {}));   // (pgrep exits 1 when nothing matches)
+  }
   // python processes only: this PowerShell's own command line has the file name in it too
   const ps = `Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*chieri_server.py*' -and $_.ProcessId -ne $PID } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $_.ProcessId }`;
   return (strays = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps], { timeout: 30000 })
@@ -173,7 +235,7 @@ function startServer(o = {}) {
     }, 20000);
     // no stdin: the server watches the app's process instead (see watch_parent in chieri_server.py)
     const proc = me.proc = spawn(py, ['-u', SERVER, '--model', MODEL, '--cache', path.join(WORK, 'cache'), '--device', device, '--parent', String(process.pid)],
-      { cwd: WORK, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' } });
+      { cwd: WORK, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...PYENV, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' } });
     lines(proc.stdout, l => {
       const m = /^CHIERI_READY (.+)$/.exec(l);
       if (!m) return log(l);
@@ -216,11 +278,15 @@ let busy = false;
 function chieri(sender, o) {
   const text = String(o.text || '').trim().slice(0, 300);
   if (!text) return Promise.resolve({ ok: false, error: '没有要说的话' });
-  const key = hash('chieri|' + modelId() + '|' + text), hit = cacheGet(key);
-  if (hit) return Promise.resolve({ ok: true, bytes: hit });
+  // fixed lines (o.fixed) live in fixed/ and are never evicted; one said before as an ordinary line moves there
+  const { id, dir } = chieriCache(), key = hash('chieri|' + id + '|' + text);
+  const fixed = path.join(dir, 'fixed', key), plain = path.join(dir, key), file = o.fixed ? fixed : plain;
+  let hit = cacheGet(fixed);
+  if (!hit && (hit = cacheGet(plain)) && o.fixed) try { fs.mkdirSync(path.dirname(fixed), { recursive: true }); fs.renameSync(plain, fixed); } catch (_) {}
+  if (hit) return Promise.resolve({ ok: true, bytes: hit, cached: true });
   if (!o.batch) newest[sender] = Math.max(newest[sender] || 0, o.id || 0);
   return new Promise(resolve => {
-    const job = { o, text, key, sender, resolve }, i = o.batch ? -1 : jobs.findIndex(j => j.o.batch);
+    const job = { o, text, file, sender, resolve }, i = o.batch ? -1 : jobs.findIndex(j => j.o.batch);
     if (i < 0) jobs.push(job); else jobs.splice(i, 0, job);
     pump();
   });
@@ -239,7 +305,7 @@ async function pump() {
         body: JSON.stringify({ text: j.text }), signal: AbortSignal.timeout(j.o.batch ? 600000 : 180000) });
       const buf = Buffer.from(await res.arrayBuffer());
       if (!res.ok) { let m = ''; try { m = JSON.parse(buf.toString('utf8')).error; } catch (_) { m = buf.toString('utf8').slice(0, 200); } throw new Error(m || 'HTTP ' + res.status); }
-      cachePut(j.key, buf);
+      cachePut(j.file, buf);
       j.resolve({ ok: true, bytes: buf });
     }
   } catch (e) { j.resolve({ ok: false, error: e.name === 'TimeoutError' ? '本地语音合成超时' : e.message }); }
@@ -255,6 +321,7 @@ r['missing'] = [m for m in mods if u.find_spec(m) is None]
 try:
     import torch
     r['torch'] = torch.__version__; r['cuda'] = torch.cuda.is_available(); r['gpu'] = torch.cuda.get_device_name(0) if r['cuda'] else ''
+    r['mps'] = bool(getattr(torch.backends, 'mps', None) and torch.backends.mps.is_available())
 except Exception as e:
     r['torchError'] = str(e)
 print('CHIERI_CHECK ' + json.dumps(r, ensure_ascii=False))`;
@@ -270,7 +337,11 @@ async function check(o) {
 // a 64-bit Python 3.12 to create the environment from (the py launcher, or the usual install folders)
 async function findPython() {
   const L = process.env.LOCALAPPDATA || '', PF = process.env.ProgramFiles || 'C:\\Program Files';
-  const tries = [['py', ['-3.12']], [path.join(L, 'Programs', 'Python', 'Python312', 'python.exe'), []], [path.join(PF, 'Python312', 'python.exe'), []], ['C:\\Python312\\python.exe', []]];
+  // an app started from Finder does not get the shell's PATH, so the usual places are tried by full path
+  const tries = WIN ? [['py', ['-3.12']], [path.join(L, 'Programs', 'Python', 'Python312', 'python.exe'), []], [path.join(PF, 'Python312', 'python.exe'), []], ['C:\\Python312\\python.exe', []]]
+    : [['/opt/homebrew/bin/python3.12', []], ['/opt/homebrew/opt/python@3.12/bin/python3.12', []], ['/usr/local/bin/python3.12', []],
+      ['/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12', []], [path.join(os.homedir(), '.local', 'bin', 'python3.12'), []],
+      ['python3.12', []]];
   for (const [cmd, pre] of tries) {
     if (path.isAbsolute(cmd) && !fs.existsSync(cmd)) continue;
     try {
@@ -378,7 +449,7 @@ function adoptEnv() {
     if (r.ok && !r.missing.length && !setupJob && n === setupRuns) { try { markReady(r); } catch (_) { return; } changed(); }
   });
 }
-async function hasNvidia() { try { return /GPU \d/.test(await run('nvidia-smi', ['-L'], { timeout: 15000 })); } catch (_) { return false; } }
+async function hasNvidia() { if (MAC) return false; try { return /GPU \d/.test(await run('nvidia-smi', ['-L'], { timeout: 15000 })); } catch (_) { return false; } }
 async function setup(o) {
   if (setupJob) return { ok: false, error: '正在安装中' };
   if (!LOCAL) return { ok: false, error: '这个版本没有内置本地声线模型' };
@@ -395,8 +466,8 @@ async function setup(o) {
   try {
     stopServer(false, '开始安装运行环境'); await stopStrays();   // a running server holds files pip may have to replace
     const gpu = o.device === 'cpu' ? false : o.device === 'cuda' ? true : await hasNvidia();
-    const torchTitle = `安装 PyTorch 2.7.1（${gpu ? 'CUDA 12.8 显卡版，约 3.3 GB' : o.device === 'cpu' ? 'CPU 版' : '没有检测到 NVIDIA 显卡，安装 CPU 版'}）`;
-    const req = path.join(MODEL, 'requirements-locked.txt');
+    const torchTitle = `安装 PyTorch 2.7.1（${MAC ? 'macOS 版' : gpu ? 'CUDA 12.8 显卡版，约 3.3 GB' : o.device === 'cpu' ? 'CPU 版' : '没有检测到 NVIDIA 显卡，安装 CPU 版'}）`;
+    const req = path.join(MODEL, 'requirements-locked.txt');   // (locked on Windows; installs as is on macOS arm64 too)
     let reqs = 150; try { reqs = fs.readFileSync(req, 'utf8').split(/\r?\n/).filter(l => /^[A-Za-z0-9]/.test(l)).length || reqs; } catch (_) {}
     // shares of the bar: about how long each step takes (PyTorch for the GPU is a 3.3 GB download)
     bar.plan([['python', '查找 Python 3.12', 1], ['venv', '创建虚拟环境', 3], ['torch', torchTitle, gpu ? 62 : 20],
@@ -413,9 +484,11 @@ async function setup(o) {
     if (!had) await step('创建虚拟环境：' + venv, base, ['-m', 'venv', venv]);
     const pip = await pipRaw() ? ['--progress-bar', 'raw'] : [];
     log('下载的文件很大，中间可能很久都没有新的输出，请等它装完；装好之前本地声线用不了。');
-    bar.go('torch', '连接 download.pytorch.org…');
-    await step(torchTitle, ENV_PY, ['-m', 'pip', 'install', ...pip, ...TORCH, '--index-url', gpu ? 'https://download.pytorch.org/whl/cu128' : 'https://download.pytorch.org/whl/cpu'],
-      pipMeter(bar, 'bytes', gpu ? 3.35e9 : 0.28e9));
+    // macOS: PyPI's own wheels (Apple Silicon, with MPS); the mirror serves them too
+    bar.go('torch', MAC ? (o.mirror ? '使用清华镜像' : '连接 PyPI…') : '连接 download.pytorch.org…');
+    await step(torchTitle, ENV_PY, ['-m', 'pip', 'install', ...pip, ...TORCH,
+      ...(MAC ? (o.mirror ? ['-i', MIRROR] : []) : ['--index-url', gpu ? 'https://download.pytorch.org/whl/cu128' : 'https://download.pytorch.org/whl/cpu'])],
+      pipMeter(bar, 'bytes', MAC ? 0.1e9 : gpu ? 3.35e9 : 0.28e9));
     bar.go('deps', o.mirror ? '使用清华镜像' : '连接 PyPI…');
     await step('安装 GPT-SoVITS 依赖', ENV_PY, ['-m', 'pip', 'install', ...pip, '-r', req, ...(o.mirror ? ['-i', MIRROR] : [])], pipMeter(bar, 'count', reqs));
     bar.go('check', '导入 PyTorch 和各个依赖，检查显卡…');
@@ -441,10 +514,12 @@ module.exports = function initVoice(settingsGetter) {
   ipcMain.handle('tts:setup', (_, o) => setup(o || {}));
   ipcMain.on('tts:setupCancel', () => { if (setupJob) { setupJob.cancelled = true; killTree(setupJob.child); } });
   ipcMain.handle('tts:pickPython', async e => {
-    const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), { title: '选择已有 GPT-SoVITS 环境的 python.exe', properties: ['openFile'], filters: [{ name: 'python.exe', extensions: ['exe'] }] });
+    const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(e.sender), WIN
+      ? { title: '选择已有 GPT-SoVITS 环境的 python.exe', properties: ['openFile'], filters: [{ name: 'python.exe', extensions: ['exe'] }] }
+      : { title: '选择已有 GPT-SoVITS 环境的 python（venv 的 bin/python3）', properties: ['openFile', 'showHiddenFiles'] });
     return r.canceled ? '' : r.filePaths[0];
   });
-  ipcMain.on('tts:pythonPage', () => shell.openExternal('https://www.python.org/downloads/windows/'));
+  ipcMain.on('tts:pythonPage', () => shell.openExternal(MAC ? 'https://www.python.org/downloads/macos/' : 'https://www.python.org/downloads/windows/'));
   app.on('will-quit', () => { stopServer(true); if (setupJob && setupJob.child) killTree(setupJob.child, true); });
   adoptEnv();
 };

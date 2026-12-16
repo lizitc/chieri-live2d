@@ -44,6 +44,31 @@ def stage(msg):
     faulthandler.dump_traceback_later(STALL, repeat=True, file=sys.stderr)
 
 
+def cpu_threads():
+    """Threads for synthesis on the CPU. Apple silicon: its performance cores. Measured on an M3 Pro
+    (6 performance + 6 efficiency cores), seconds per second of audio: 0.89 at 4 threads, 0.65 at 6,
+    1.11 at 8, 0.88 at 12 (work on the slower efficiency cores holds the rest up). Elsewhere 4, as before.
+    CHIERI_THREADS overrides it (for measuring)."""
+    try:
+        n = int(os.environ.get('CHIERI_THREADS', '0'))
+        if n > 0:
+            return n
+    except ValueError:
+        pass
+    if sys.platform == 'darwin':
+        try:
+            import subprocess
+            n = int(subprocess.run(['/usr/sbin/sysctl', '-n', 'hw.perflevel0.physicalcpu'], capture_output=True, text=True, timeout=5).stdout.strip())
+            if n > 0:
+                return n
+        except Exception:
+            pass
+    return 4
+
+
+THREADS = cpu_threads()
+
+
 def activate(root, cache):
     """The package's scripts/runtime.py activate(), with the caches outside the (maybe read-only) install folder."""
     repo = root / 'vendor' / 'GPT-SoVITS'
@@ -54,7 +79,7 @@ def activate(root, cache):
         path = cache / name
         path.mkdir(parents=True, exist_ok=True)
         os.environ[key] = str(path)
-    os.environ.update(PYTHONUTF8='1', version='v2Pro', OMP_NUM_THREADS='4', MKL_NUM_THREADS='4',
+    os.environ.update(PYTHONUTF8='1', version='v2Pro', OMP_NUM_THREADS=str(THREADS), MKL_NUM_THREADS=str(THREADS),
                       HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', HF_HUB_DISABLE_TELEMETRY='1',
                       TOKENIZERS_PARALLELISM='false', GRADIO_ANALYTICS_ENABLED='False')
     if importlib.util.find_spec('jieba_fast') is None:
@@ -120,7 +145,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--model', type=Path, required=True, help='the Chieri_GPTSoVITS_20261103 folder')
     ap.add_argument('--cache', type=Path, default=None, help='folder for caches and temp files (default: <model>/.cache)')
-    ap.add_argument('--device', choices=['auto', 'cuda', 'cpu'], default='auto')
+    ap.add_argument('--device', choices=['auto', 'cuda', 'mps', 'cpu'], default='auto')
     ap.add_argument('--port', type=int, default=0, help='0 = any free port')
     ap.add_argument('--parent', type=int, default=0, help='exit when this process (the app) is gone')
     a = ap.parse_args()
@@ -152,6 +177,8 @@ def main():
     since = lambda: f'{time.perf_counter() - t0:.0f} 秒'
     stage('导入 PyTorch…（第一次启动可能要一两分钟）')
     repo = activate(root, cache)
+    if a.device == 'mps':
+        os.environ.setdefault('PYTORCH_ENABLE_MPS_FALLBACK', '1')   # ops MPS lacks run on the CPU instead of failing
     t1 = time.perf_counter()
     import numpy as np
     import soundfile as sf
@@ -160,12 +187,17 @@ def main():
     skip_web_ui()
     from GPT_SoVITS.TTS_infer_pack.TTS import TTS, TTS_Config
 
-    cuda = torch.cuda.is_available() and a.device != 'cpu'
+    cuda = torch.cuda.is_available() and a.device in ('auto', 'cuda')
     if a.device == 'cuda' and not cuda:
         raise SystemExit('no CUDA GPU available (torch.cuda.is_available() is False)')
-    device = 'cuda' if cuda else 'cpu'
-    log(f"导入完成（{since()}）：torch {torch.__version__} · {('显卡 ' + torch.cuda.get_device_name(0)) if cuda else 'CPU'}")
-    torch.set_num_threads(4)
+    # Apple silicon GPU: only when asked for (macOS)
+    mps = a.device == 'mps'
+    if mps and not torch.backends.mps.is_available():
+        raise SystemExit('no Apple GPU available (torch.backends.mps.is_available() is False)')
+    device = 'cuda' if cuda else 'mps' if mps else 'cpu'
+    gpu = torch.cuda.get_device_name(0) if cuda else 'Apple GPU (MPS)' if mps else ''
+    log(f"导入完成（{since()}）：torch {torch.__version__} · {('显卡 ' + gpu) if gpu else f'CPU · {THREADS} 线程'}")
+    torch.set_num_threads(THREADS)
     rel = lambda p: os.path.relpath(p, repo)   # relative to the working folder: ASCII even if the install path is not
     pre = Path('GPT_SoVITS') / 'pretrained_models'
     config = TTS_Config({'custom': {'version': 'v2Pro', 'device': device, 'is_half': cuda,
@@ -202,7 +234,6 @@ def main():
 
     synth('こんにちは。')   # warm-up: loads the reference features and the text front-end
     faulthandler.cancel_dump_traceback_later()
-    gpu = torch.cuda.get_device_name(0) if cuda else ''
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):

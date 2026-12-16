@@ -87,6 +87,9 @@ html.bg-day #title .t2 { color: #f3ecf4; }
   background: url("../img/charm.png") center / contain no-repeat; filter: drop-shadow(0 2px 3px rgba(40,20,50,.3)); }
 #bubble::after { content: ""; position: absolute; left: 16px; bottom: -8px; border: 8px solid transparent; border-top-color: var(--cream); border-bottom: 0; }
 #bubble.hidden { display: block !important; opacity: 0; transform: scale(.85); }
+/* a line with a voice can be heard again: click the bubble (sayAgain in app.js) */
+#bubble.can-replay:not(.hidden) { pointer-events: auto; cursor: pointer; }
+#bubble.can-replay:not(.hidden):hover { box-shadow: 0 0 0 1.5px rgba(240,122,165,.8), 0 0 0 5px rgba(255,250,242,.45), 0 10px 28px rgba(10,6,30,.3); }
 .dots { display: inline-flex; gap: 4px; padding: 4px 2px; }
 .dots b { width: 6px; height: 6px; border-radius: 50%; background: #c3a9c9; animation: dot 1s infinite ease-in-out; }
 .dots b:nth-child(2) { animation-delay: .15s; } .dots b:nth-child(3) { animation-delay: .3s; }
@@ -157,6 +160,14 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 15px;
 .msg { max-width: 82%; padding: 8px 12px; border-radius: 15px; font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .msg.user { align-self: flex-end; background: var(--pink); color: #fff; border-bottom-right-radius: 4px; box-shadow: 0 2px 8px rgba(240,122,165,.25); }
 .msg.bot { align-self: flex-start; background: var(--cream); color: var(--cream-ink); border-bottom-left-radius: 4px; box-shadow: inset 0 0 0 1px rgba(226,196,150,.6); }
+/* replay button at the end of her messages, only while a voice is set */
+.msg.bot .replay { display: none; width: 20px; height: 20px; margin: -2px -6px -5px 4px; padding: 0; border: 0; border-radius: 50%;
+  vertical-align: middle; background: transparent; color: #f07aa5; opacity: .55; cursor: pointer; place-items: center; }
+html.voice-on .msg.bot .replay { display: inline-grid; }
+.msg.bot .replay::before { content: ""; width: 14px; height: 14px; background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 9v6h4l5 4V5L8 9H4zm12.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z'/%3E%3C/svg%3E") center / contain no-repeat;
+          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 9v6h4l5 4V5L8 9H4zm12.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z'/%3E%3C/svg%3E") center / contain no-repeat; }
+.msg.bot .replay:hover { opacity: 1; background: rgba(240,122,165,.14); }
 .msg.sys { align-self: center; max-width: 92%; background: transparent; color: var(--ink3); font-size: 11.5px; text-align: center; padding: 2px 8px; }
 .msg.sys a { color: var(--accent); cursor: pointer; text-decoration: underline; margin-left: 4px; }
 /* a sticker with a note: greetings and errors */

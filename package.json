@@ -9,7 +9,8 @@
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --win nsis --config build/full.config.js",
-    "dist:lite": "electron-builder --win nsis --config build/lite.config.js"
+    "dist:lite": "electron-builder --win nsis --config build/lite.config.js",
+    "dist:mac": "electron-builder --mac --config build/mac-full.config.js && codesign --force --deep --sign - dist/mac-arm64/千绘莉.app"
   },
   "build": {
     "appId": "com.lizitcxyz.nekomimi",
