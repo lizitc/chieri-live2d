@@ -78,10 +78,12 @@ const Voice = {
   ready: new Map(),        // text -> pending audio made by prepare()
   ja: new Map(),           // Chinese -> Japanese translations made by the AI model (kept in localStorage)
   errAt: 0,
+  liveAt: 0,               // when a line she is about to say was last sent to the local voice
 
   async init() {
     this.caps.desktop = !!window.petAPI;
     if (window.petAPI) try { Object.assign(this.caps, await window.petAPI.ttsInfo()); } catch (_) {}
+    if ((this.caps.server || {}).state === 'ready') this.warmSoon();
     try { this.ja = new Map(JSON.parse(localStorage.getItem('l2d.ja') || '[]')); } catch (_) {}
     // browsers keep audio muted until the first click or key
     const unlock = () => { if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); };
@@ -92,7 +94,8 @@ const Voice = {
       if (i.envReady && !wasReady && this.engine() === 'chieri') window.petAPI.chieriStart({});
       const s = i.server || {};
       if (s.state !== was && this.engine() === 'chieri' && typeof toast === 'function') {
-        if (s.state === 'ready') toast(`声线模型已加载（${s.device === 'cuda' ? 'NVIDIA 显卡' : 'CPU，会比较慢'}）`, 2600, 'happy');
+        if (s.state === 'ready') this.warmSoon();
+        if (s.state === 'ready') toast(`声线模型已加载（${s.device === 'cuda' ? 'NVIDIA 显卡' : s.device === 'mps' ? 'Apple 芯片 GPU' : 'CPU，会比较慢'}）`, 2600, 'happy');
         if (s.state === 'error') toast('本地语音：' + s.msg, 5000, 'pout');
       }
     });
@@ -130,13 +133,34 @@ const Voice = {
     if (this.ready.size > 6) this.ready.delete(this.ready.keys().next().value);
     return Promise.race([p, new Promise(r => setTimeout(r, timeout))]);
   },
-  // text -> decoded AudioBuffer (null when there is nothing to say); throws on failure
+  // text -> decoded AudioBuffer (null when there is nothing to say); throws on failure.
+  // The local voice takes a few seconds a line, so a line of several sentences that is not a fixed one (those
+  // are pre-generated whole) is made sentence by sentence and comes back as { parts: [first, ...promises] }
+  // as soon as the first sentence is ready: it plays while the rest are made. opt.whole: always in one piece.
   async make(text, opt = {}) {
     const eng = this.engine();
     const words = this.wantsJa() ? await this.toJa(text, opt.ja) : this.spoken(text);
     if (!words || eng === 'off') return null;
-    const bytes = await this.synth(eng, words, opt);
+    const fixed = String(text).trim() in VOICE_JA;   // (the shell keeps these for good, see electron/voice.js)
+    const parts = eng === 'chieri' && !opt.whole && !opt.batch && !fixed ? this.sentences(words) : [words];
+    if (parts.length > 1) {
+      // one id for every part: the shell skips queued lines older than the newest, and none of these is older
+      const id = performance.timeOrigin + performance.now();
+      const bufs = parts.map(p => this.synth(eng, p, { ...opt, id }).then(b => b ? this.decode(b) : null));
+      bufs.slice(1).forEach(p => p.catch(() => {}));   // (reported when their turn to play comes)
+      const first = await bufs[0];
+      return first ? { parts: [first, ...bufs.slice(1)] } : null;
+    }
+    const bytes = await this.synth(eng, words, fixed ? { ...opt, fixed } : opt);
     return bytes ? this.decode(bytes) : null;
+  },
+  // a Japanese line -> its sentences; a short one stays with its neighbour (the model reads fragments badly)
+  sentences(t) {
+    const out = [];
+    for (const s of (String(t).match(/[^。！？!?…]+[。！？!?…」』）)]*/g) || [t]).map(x => x.trim()).filter(Boolean)) {
+      if (out.length && (out[out.length - 1].length < 10 || s.length < 6)) out[out.length - 1] += s; else out.push(s);
+    }
+    return out.length ? out : [t];
   },
 
   async toJa(text, ja) {
@@ -158,7 +182,8 @@ const Voice = {
   async synth(eng, text, opt = {}) {
     if (eng === 'chieri') {
       const c = this.cfg().chieri;
-      const r = await window.petAPI.chieri({ text, id: performance.timeOrigin + performance.now(), batch: !!opt.batch, python: c.python, device: c.device });
+      if (!opt.batch) this.liveAt = performance.now();
+      const r = await window.petAPI.chieri({ text, id: opt.id || performance.timeOrigin + performance.now(), batch: !!opt.batch, fixed: !!opt.fixed, python: c.python, device: c.device });
       if (r.stale) return null;
       if (!r.ok) throw new Error(r.error || '本地语音合成失败');
       return r.bytes;
@@ -219,17 +244,31 @@ const Voice = {
     const ab = bytes instanceof ArrayBuffer ? bytes.slice(0) : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
     return this.audio().decodeAudioData(ab);
   },
+  // an AudioBuffer, or what make() returns for a line made in parts: each part starts when the one before
+  // has ended and it has been made; stop() or a newer line ends the rest
   play(buf) {
     const ctx = this.audio(); if (ctx.state === 'suspended') ctx.resume();
     this.stop();
-    const src = ctx.createBufferSource(); src.buffer = buf; src.connect(this.gain);
-    this.gain.gain.value = Math.max(0, Math.min(1, +this.cfg().volume || 0));
-    src.onended = () => { if (this.src === src) { this.src = null; this.playing = false; } };
-    src.start(); this.src = src; this.playing = true;
-    // the bubble stays up while she is still talking
-    if (!bubble.classList.contains('hidden')) bubbleHide = Math.max(bubbleHide, S.t + buf.duration + 0.8);
+    const parts = buf && buf.parts ? buf.parts : [buf], run = this.run = {};
+    const step = async i => {
+      if (this.run !== run) return;
+      if (i >= parts.length) { this.run = null; this.playing = false; return; }
+      // still being made: keep the bubble up meanwhile (it would otherwise go 0.8 s after the last part)
+      const hold = setInterval(() => { if (this.run === run && !bubble.classList.contains('hidden')) bubbleHide = Math.max(bubbleHide, S.t + 0.9); }, 300);
+      let b = null; try { b = await parts[i]; } catch (e) { this.fail(e); } finally { clearInterval(hold); }
+      if (this.run !== run) return;
+      if (!b) return step(i + 1);
+      const src = ctx.createBufferSource(); src.buffer = b; src.connect(this.gain);
+      this.gain.gain.value = Math.max(0, Math.min(1, +this.cfg().volume || 0));
+      src.onended = () => { if (this.src === src) { this.src = null; step(i + 1); } };
+      src.start(); this.src = src; this.playing = true;
+      // the bubble stays up while she is still talking
+      if (!bubble.classList.contains('hidden')) bubbleHide = Math.max(bubbleHide, S.t + b.duration + 0.8);
+    };
+    step(0);
   },
   stop() {
+    this.run = null;
     if (this.src) { const s = this.src; this.src = null; s.onended = null; try { s.stop(); } catch (_) {} }
     this.playing = false;
   },
@@ -250,10 +289,39 @@ const Voice = {
   // settings dialog: speak a test line with the settings being edited
   async test(text = '你好，我是千绘莉。今天也要好好努力哦。') {
     ++this.seq; this.stop();
-    const buf = await this.make(text, { kind: 'chat' });
+    const buf = await this.make(text, { kind: 'chat', whole: true });
     if (!buf) throw new Error('这句没有可以朗读的内容');
     this.play(buf);
     return buf.duration;
+  },
+  // local voice: once the model is ready, quietly make the fixed lines that are not cached yet, one at a time
+  // while she is quiet, so reactions speak at once without anyone pressing 预生成固定台词. Cached lines cost
+  // nothing (the shell answers from the disk cache), so after the first time this only checks. A line she is
+  // about to say goes ahead of these in the shell's queue; at worst it waits for the one being made.
+  warmSoon() { clearTimeout(this.warmT); this.warmT = setTimeout(() => this.warm(), 15000); },
+  async warm() {
+    if (this.warming || !window.petAPI) return;
+    const live = () => this.engine() === 'chieri' && (this.caps.server || {}).state === 'ready';
+    if (!live()) return;
+    this.warming = true;
+    let made = 0;
+    try {
+      const all = [...new Set([...Object.values(LINES).flat(), ...Object.keys(VOICE_JA)].map(t => String(t).trim()).filter(t => t in VOICE_JA))];
+      for (const t of all) {
+        const words = this.spoken(VOICE_JA[t]);
+        if (!words) continue;
+        // not while she talks, a reply is on its way, she spoke a moment ago, or 预生成 runs
+        while (this.playing || performance.now() - this.liveAt < 10000 || this.pregenStop === false || AI.inflight > 0) {
+          if (!live()) return;
+          await new Promise(r => setTimeout(r, 1000));
+        }
+        if (!live()) return;
+        const c = this.cfg().chieri;
+        const r = await window.petAPI.chieri({ text: words, batch: true, fixed: true, python: c.python, device: c.device }).catch(() => null);
+        if (r && r.ok && !r.cached) made++;
+      }
+      if (made && typeof toast === 'function') toast(`常用台词的语音已在后台缓存好（新增 ${made} 句）`, 2600, 'happy');
+    } finally { this.warming = false; }
   },
   // make the audio of every fixed line ahead of time (desktop: cached on disk), so reactions speak at once
   async pregen(progress) {
@@ -262,7 +330,7 @@ const Voice = {
     let done = 0, failed = 0, lastErr = null; this.pregenStop = false;
     for (const t of all) {
       if (this.pregenStop) break;
-      try { const w = this.wantsJa() ? await this.toJa(t) : this.spoken(t); if (w) await this.synth(eng, w, { batch: true }); }
+      try { const w = this.wantsJa() ? await this.toJa(t) : this.spoken(t); if (w) await this.synth(eng, w, { batch: true, fixed: String(t).trim() in VOICE_JA }); }
       catch (e) { failed++; lastErr = e; if (failed >= 3 && failed === done + 1) throw e; }
       progress(++done, all.length, failed);
     }

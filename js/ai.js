@@ -135,37 +135,76 @@ ${s.persona}
     return t.trim().replace(/^[「"']+|[」"']+$/g, '');
   },
   // system prompt + messages -> the model's text
-  async complete(sys, msgs, { timeout = 20000, maxTokens = 500, temperature = 0.9 } = {}) {
+  inflight: 0,   // requests on their way: the voice's background caching (Voice.warm) waits for them
+  async complete(sys, msgs, opt = {}) {
+    this.inflight++;
+    try { return await this.completeOnce(sys, msgs, opt); } finally { this.inflight--; }
+  },
+  async completeOnce(sys, msgs, { timeout = 20000, maxTokens = 500, temperature = 0.9 } = {}) {
     const s = Store.data;
     let req;
     if (s.kind === 'anthropic') {
       req = { url: s.baseUrl.replace(/\/+$/, '') + '/v1/messages',
         headers: { 'content-type': 'application/json', 'x-api-key': s.apiKey, 'anthropic-version': '2026-10-21', 'anthropic-dangerous-direct-browser-access': 'true' },
         body: { model: s.model, max_tokens: 4000, system: sys, messages: msgs, output_config: { effort: 'low' } } };
-    } else {
-      const headers = { 'content-type': 'application/json' }; if (s.apiKey) headers.authorization = 'Bearer ' + s.apiKey;
-      req = { url: s.baseUrl.replace(/\/+$/, '') + '/chat/completions', headers,
-        body: { model: s.model, max_tokens: maxTokens, temperature, messages: [{ role: 'system', content: sys }, ...msgs] } };
-    }
+    } else return this.completeOpenAI(s, sys, msgs, { timeout, maxTokens, temperature });
     const res = await this.post(req, timeout);
-    if (s.kind === 'anthropic') {
-      if (res.stop_reason === 'refusal') throw new Error('模型拒绝了这次请求');
-      return (res.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+    if (res.stop_reason === 'refusal') throw new Error('模型拒绝了这次请求');
+    return (res.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+  },
+
+  // What each endpoint + model turned out to take. OpenAI's newer models refuse max_tokens (they want
+  // max_completion_tokens) and any temperature but the default; other OpenAI-compatible services may only
+  // know max_tokens. api.openai.com starts with max_completion_tokens (every chat model there takes it),
+  // the rest with max_tokens, and a 400 that names one of these fields as unsupported switches it and retries.
+  quirks: {},
+  async completeOpenAI(s, sys, msgs, { timeout, maxTokens, temperature }) {
+    const base = s.baseUrl.replace(/\/+$/, ''), key = base + '|' + s.model;
+    let host = ''; try { host = new URL(base).hostname; } catch (_) {}
+    const q = this.quirks[key] || (this.quirks[key] = { completionTokens: /(^|\.)api\.openai\.com$/.test(host), noTemperature: false });
+    const headers = { 'content-type': 'application/json' }; if (s.apiKey) headers.authorization = 'Bearer ' + s.apiKey;
+    let res;
+    for (let tries = 0; ; tries++) {
+      // max_completion_tokens also covers a reasoning model's hidden reasoning, so that cap is roomier
+      // (a ceiling, not what gets used): with 300–500 the reasoning alone can use it all up
+      const body = { model: s.model, ...(q.completionTokens ? { max_completion_tokens: Math.max(maxTokens, 4000) } : { max_tokens: maxTokens }),
+        ...(q.noTemperature ? {} : { temperature }), messages: [{ role: 'system', content: sys }, ...msgs] };
+      try { res = await this.post({ url: base + '/chat/completions', headers, body }, timeout); break; }
+      catch (e) {
+        const bad = tries < 3 && e.status === 400 ? this.unsupportedField(e.body) : '';
+        if (bad === 'max_tokens' && !q.completionTokens) q.completionTokens = true;
+        else if (bad === 'max_completion_tokens' && q.completionTokens) q.completionTokens = false;
+        else if (bad === 'temperature' && !q.noTemperature) q.noTemperature = true;
+        else throw e;
+      }
     }
-    return res.choices && res.choices[0] && res.choices[0].message && res.choices[0].message.content || '';
+    const c = res.choices && res.choices[0];
+    const text = c && c.message && c.message.content || '';
+    if (!text && c && c.finish_reason === 'length') throw new Error('模型的回复被截断了：输出上限用完了（可能都用在了推理上）');
+    return text;
+  },
+  // a 400's body -> the request field it says is not supported ('' if it is about something else)
+  unsupportedField(body) {
+    let err = {}; try { err = JSON.parse(body).error || {}; } catch (_) {}
+    const msg = String(err.message || body || ''), fields = ['max_tokens', 'max_completion_tokens', 'temperature'];
+    if (fields.includes(err.param) && /unsupported|not supported|does not support/i.test(msg + ' ' + (err.code || ''))) return err.param;
+    const m = /Unsupported (?:parameter|value): '(\w+)'|'(\w+)' (?:is not supported|does not support)/i.exec(msg);
+    const f = m && (m[1] || m[2]);
+    return fields.includes(f) ? f : '';
   },
 
   async post(req, timeout) {
     if (window.petAPI) {
       const r = await window.petAPI.aiRequest({ url: req.url, headers: req.headers, body: JSON.stringify(req.body), timeout });
-      if (!r.ok) throw new Error(r.error || `HTTP ${r.status}: ${String(r.text || '').slice(0, 200)}`);
+      // (status and body ride along so completeOpenAI can tell which field a 400 is about)
+      if (!r.ok) throw Object.assign(new Error(r.error || `HTTP ${r.status}: ${String(r.text || '').slice(0, 200)}`), { status: r.status, body: r.text || '' });
       return JSON.parse(r.text);
     }
     const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), timeout);
     try {
       const r = await fetch(req.url, { method: 'POST', headers: req.headers, body: JSON.stringify(req.body), signal: ctl.signal });
       const t = await r.text();
-      if (!r.ok) throw new Error(`HTTP ${r.status}: ${t.slice(0, 200)}`);
+      if (!r.ok) throw Object.assign(new Error(`HTTP ${r.status}: ${t.slice(0, 200)}`), { status: r.status, body: t });
       return JSON.parse(t);
     } catch (e) { throw e.name === 'AbortError' ? new Error('请求超时') : e; } finally { clearTimeout(timer); }
   },

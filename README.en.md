@@ -109,7 +109,9 @@ All engines except the Chieri voice work in any language: by default they read t
    - If one step takes more than a minute and a half, a block starting with "Timeout" appears in the log: that is the code it is running at that moment. If it is still not loaded after 10 minutes, it stops with an error. In that case, copy the whole log under the voice settings and send it to the developer; it shows where it got stuck.
 4. If you already have a Python environment that runs GPT-SoVITS (a version that supports v2ProPlus), enter its `python.exe` in the "Python" field and skip setup. "检测环境" (check environment) lists the Python and PyTorch versions, the GPU and any missing modules.
 
-Local synthesis is slower than online services: one or two seconds per line with a GPU, much slower on CPU only. "预生成固定台词" (pre-generate fixed lines) synthesizes all fixed lines ahead of time and stores them, so reactions like head pats and ear pulls speak immediately. Generated audio is stored in `tts-cache` in your user folder, shared by all engines, up to about 400 MB. AI replies are different every time and can only be made on the spot: the text waits up to 10 seconds for the audio (6 seconds for touch reactions), then appears anyway.
+Local synthesis is slower than online services: one or two seconds per line with a GPU, much slower on CPU only. The fixed lines (reactions like head pats and ear pulls) are made in the background once the model has loaded and she is idle (a few minutes the first time, with a notice when done; it pauses while she talks or waits for an AI reply), so those reactions then speak immediately. "预生成固定台词" (pre-generate fixed lines) does the same on demand. AI replies are different every time and can only be made on the spot, but sentence by sentence: she starts speaking as soon as the first sentence is ready and the rest are made while she talks. The text waits up to 10 seconds for the audio (6 seconds for touch reactions), then appears anyway.
+
+Generated audio is stored in `tts-cache` in your user folder, shared by all engines. Fixed lines are kept; anything else goes after 30 days unused, and beyond about 400 MB the least recently used goes first. Audio made with a model that is no longer installed is deleted right away. Updating the app keeps the cache.
 
 **After changing the model or updating**:
 
@@ -166,6 +168,21 @@ The full edition needs the voice model package. Unzip `Chieri_GPTSoVITS_20261103
 The interface images in `img/` are made by `tools/ui-art.ps1` from the originals in `art/` (generated with GPT Image; the prompts are in `art/千绘莉化_提示词.md`): it cuts them out, crops and scales them. The installer's sidebar and header images are made by `tools/installer-art.ps1`. After replacing an original, run the two scripts again.
 
 `electron/` is the desktop shell: `main.js` handles the windows, tray, settings and AI requests; `voice.js` handles voice (online requests, caching, the local model process and environment setup); `preload.js` is the only interface between the page and the shell.
+
+## macOS (Apple silicon)
+
+There is no installer for macOS; build the `.app` from source:
+
+```bash
+npm install
+npm run dist:mac
+```
+
+This gives `dist/mac-arm64/千绘莉.app`; drag it into Applications. It uses the full-edition config (`build/mac-full.config.js`, an arm64 `.app` only), so prepare the model package as in "Packaging" above. Without a developer certificate the app is ad-hoc signed after packaging (`codesign --sign -`); apps on Apple silicon must be signed to run.
+
+- **Local voice**: install Python 3.12 with Homebrew (`brew install python@3.12`), then click "一键安装环境" (one-click setup) in the voice settings. The environment goes into `~/Library/Application Support/千绘莉/chieri-tts`; PyTorch is the macOS build, and the model package's `requirements-locked.txt` works as it is.
+- **CPU only**: the number of threads is the number of performance cores (the efficiency cores slow it down). The Apple GPU (MPS) was tried: 7–18 seconds per line on an M3 Pro, slower than the CPU (3–4 seconds), so the settings do not offer it.
+- The API Key in the settings is encrypted with the macOS keychain.
 
 ## Interactions
 
